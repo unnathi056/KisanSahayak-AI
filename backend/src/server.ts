@@ -5,9 +5,10 @@ import { timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { ConditionResult, FarmerProfile, Scheme } from './types.js';
+import { IRRIGATION_TYPES, SOCIAL_CATEGORIES, type ConditionResult, type FarmerProfile, type IrrigationType, type Scheme, type SocialCategory } from './types.js';
 import { evaluateEligibility } from './eligibility.js';
 import { createAdminSupabaseClient, createPublicSupabaseClient, createUserSupabaseClient, isSupabaseConfigured } from './supabase.js';
+import { getChecklistDocuments, normalizeChecklistManifest } from './documentChecklist.js';
 
 const backendEnvPath = resolve(process.cwd(), '.env');
 const projectEnvPath = resolve(process.cwd(), '../.env');
@@ -40,10 +41,20 @@ function resolveSchemesJsonPath(): string {
   return resolve(process.cwd(), 'src/schemes.json');
 }
 const schemes = JSON.parse(readFileSync(resolveSchemesJsonPath(), 'utf8')) as Scheme[];
-let recommendationTestCatalog: (Scheme & { verification_status?:string; conditions?:import('./types.js').EligibilityCondition[] })[] | null = null;
+type StoredScheme = Scheme & {
+  verification_status?:string;
+  conditions?:import('./types.js').EligibilityCondition[];
+  additionalRequirements?:{id:string;required:boolean;verificationStatus:string;sourceUrl?:string;lastVerifiedAt?:string}[];
+};
+const schemeCatalogCacheTtlMs=30_000;
+let cachedSchemeCatalog:{data:StoredScheme[];expiresAt:number}|null=null;
+let schemeCatalogLoad:Promise<StoredScheme[]|null>|null=null;
+let recommendationTestCatalog: StoredScheme[] | null = null;
 export function setRecommendationCatalogForTests(catalog: typeof recommendationTestCatalog): void {
   if (process.env.NODE_ENV !== 'test') throw new Error('Test catalogue override is only available in test mode.');
   recommendationTestCatalog=catalog;
+  cachedSchemeCatalog=null;
+  schemeCatalogLoad=null;
 }
 const defaultAllowedOrigins = [
   'http://localhost:5173',
@@ -84,6 +95,12 @@ app.use(cors({
 app.use(express.json({ limit: '16kb' }));
 
 function fail(res: express.Response, message: string, status = 400) { return res.status(status).json({ success: false, error: message }); }
+type AsyncRouteHandler = (req: express.Request, res: express.Response, next: express.NextFunction) => Promise<unknown>;
+function asyncHandler(handler: AsyncRouteHandler): express.RequestHandler {
+  return (req, res, next) => {
+    void handler(req, res, next).catch(next);
+  };
+}
 type AuthenticatedRequest = { client: NonNullable<ReturnType<typeof createUserSupabaseClient>>; user: { id:string; email?:string; user_metadata?:Record<string,unknown> } };
 async function authenticate(req: express.Request): Promise<AuthenticatedRequest | null> {
   const authorization = req.header('authorization') || '';
@@ -95,27 +112,59 @@ async function authenticate(req: express.Request): Promise<AuthenticatedRequest 
   if (error || !data.user) return null;
   return { client, user: data.user };
 }
-async function loadSchemes(): Promise<(Scheme & { verification_status?: string; conditions?: import('./types.js').EligibilityCondition[] })[]> {
-  if (process.env.NODE_ENV === 'test' && recommendationTestCatalog) return recommendationTestCatalog;
+async function loadSchemes(): Promise<StoredScheme[]> {
+  const localManifestById = new Map(schemes.map(scheme => [scheme.id, scheme.documentChecklist]));
+  const addChecklistDocuments = (scheme: StoredScheme): StoredScheme => {
+    const manifestData = scheme.documentChecklist === undefined
+      ? localManifestById.get(scheme.id)
+      : scheme.documentChecklist;
+    const documentChecklist = normalizeChecklistManifest(manifestData);
+    return {
+      ...scheme,
+      documentChecklist,
+      checklistDocuments: getChecklistDocuments(documentChecklist),
+    };
+  };
+  if (process.env.NODE_ENV === 'test' && recommendationTestCatalog) return recommendationTestCatalog.map(addChecklistDocuments);
+  if (cachedSchemeCatalog && cachedSchemeCatalog.expiresAt > Date.now()) return cachedSchemeCatalog.data;
+  if (schemeCatalogLoad) return (await schemeCatalogLoad) || schemes.filter(s => s.status === 'active').map(addChecklistDocuments);
   const client = createPublicSupabaseClient();
   if (client) {
-    const { data, error } = await client.from('scheme_catalog').select('data,verification_status').eq('verification_status','verified');
-    if (!error && data?.length) {
-      return data
+    const request = (async():Promise<StoredScheme[]|null> => {
+      const { data, error } = await client.from('scheme_catalog').select('data,verification_status').eq('verification_status','verified');
+      if (error) return null;
+      if (!data?.length) {
+        const fallback=schemes.filter(s => s.status === 'active').map(addChecklistDocuments);
+        cachedSchemeCatalog={data:fallback,expiresAt:Date.now()+schemeCatalogCacheTtlMs};
+        return fallback;
+      }
+      const catalog=data
         .filter(row => row.verification_status === 'verified')
-        .map(row => ({
+        .map(row => addChecklistDocuments({
           ...(row.data as Scheme),
           verification_status: row.verification_status as string,
         }))
         .filter(s => s.status === 'active');
+      cachedSchemeCatalog={data:catalog,expiresAt:Date.now()+schemeCatalogCacheTtlMs};
+      return catalog;
+    })();
+    schemeCatalogLoad=request;
+    try {
+      return (await request) || schemes.filter(s => s.status === 'active').map(addChecklistDocuments);
+    } finally {
+      if (schemeCatalogLoad === request) schemeCatalogLoad=null;
     }
   }
-  return schemes.filter(s => s.status === 'active');
+  return schemes.filter(s => s.status === 'active').map(addChecklistDocuments);
 }
 
 const aiRateLimitWindowMs=60_000;
 const aiRateLimitMaxRequests=10;
 const aiRateLimitMaxClients=20_000;
+const geminiRequestBudgetMs=45_000;
+const geminiAttemptTimeoutMs=20_000;
+const geminiMaxAttempts=2;
+const geminiRetryDelayMs=1_000;
 const aiRequestWindows=new Map<string,{count:number;resetAt:number}>();
 function limitGeminiRequests(req:express.Request,res:express.Response,next:express.NextFunction):void {
   const now=Date.now();
@@ -160,16 +209,41 @@ function validateProfile(body: Record<string, unknown>): string | null {
   if (!['owner','tenant_sharecropper','landless','unknown'].includes(String(body.landholding_status))) return 'Choose a landholding status.';
   if (body.landholding_status === 'landless' && body.land_size !== 0) return 'Land size must be zero for landless farmers.';
   if (body.landholding_status !== 'landless' && body.land_size === 0) return 'Land size must be greater than zero.';
+  if (body.annual_family_income !== undefined && body.annual_family_income !== null && (typeof body.annual_family_income !== 'number' || !Number.isFinite(body.annual_family_income) || body.annual_family_income < 0 || body.annual_family_income > 999999999999.99)) return 'Enter a valid annual family income or leave it blank.';
+  if (
+    body.social_category !== undefined &&
+    body.social_category !== null &&
+    (typeof body.social_category !== 'string' || !SOCIAL_CATEGORIES.includes(body.social_category as SocialCategory))
+  ) return 'Choose a valid social category or leave it blank.';
+  if (body.irrigation_types !== undefined && body.irrigation_types !== null) {
+    if (
+      !Array.isArray(body.irrigation_types) ||
+      body.irrigation_types.length > 20 ||
+      body.irrigation_types.some(item => typeof item !== 'string' || !IRRIGATION_TYPES.includes(item as IrrigationType))
+    ) {
+      return 'Choose valid irrigation types or leave them blank.';
+    }
+  }
+  if (body.irrigation_other !== undefined && body.irrigation_other !== null) {
+    if (typeof body.irrigation_other !== 'string' || body.irrigation_other.trim().length > 120) {
+      return 'Other irrigation type must be 120 characters or fewer.';
+    }
+  }
+  const selectedIrrigationTypes = Array.isArray(body.irrigation_types) ? body.irrigation_types : [];
+  if (selectedIrrigationTypes.includes('other')) {
+    if (typeof body.irrigation_other !== 'string' || !body.irrigation_other.trim()) {
+      return 'Specify the other irrigation type.';
+    }
+  }
   return null;
 }
-type StoredProfile = { id:string; state:string; district:string; crops:string[]; land_size:number; land_unit:string; landholding_status:string };
-type StoredScheme = Scheme & { verification_status?:string; conditions?:import('./types.js').EligibilityCondition[]; additionalRequirements?:{id:string;required:boolean;verificationStatus:string;sourceUrl?:string;lastVerifiedAt?:string}[] };
+type StoredProfile = { id:string; state:string; district:string; crops:string[]; annual_family_income?:number|null; social_category?:SocialCategory|null; irrigation_types?:IrrigationType[]|null; irrigation_other?:string|null; land_size:number; land_unit:string; landholding_status:string };
 function evaluateNotificationMatch(profile: StoredProfile, scheme: StoredScheme): { matches:boolean; reason:string } {
   const result=evaluateEligibility({state:profile.state,district:profile.district,crops:profile.crops,landSize:profile.land_size,landUnit:profile.land_unit==='acre'?'acre':'hectare',landholdingType:profile.landholding_status},scheme);
   return {matches:result.status==='eligible',reason:result.reason};
 }
-type NotificationProfile = StoredProfile & { id:string };
-type VerifiedSchemeRecord = { id:string; data:unknown; verification_status:string };
+type NotificationProfile = StoredProfile & { id:string; updated_at:string };
+type VerifiedSchemeRecord = { id:string; data:unknown; verification_status:string; created_at:string; updated_at:string };
 type NotificationAdmin = NonNullable<ReturnType<typeof createAdminSupabaseClient>>;
 
 function matchingNotification(profile:NotificationProfile,record:VerifiedSchemeRecord) {
@@ -178,17 +252,38 @@ function matchingNotification(profile:NotificationProfile,record:VerifiedSchemeR
   if(scheme.status!=='active'||!Array.isArray(scheme.conditions))return null;
   const match=evaluateNotificationMatch(profile,scheme);
   if(!match.matches)return null;
+  const updated=Date.parse(record.updated_at);
+  const created=Date.parse(record.created_at);
+  if(!Number.isFinite(updated)||!Number.isFinite(created))return null;
+  const eventType=updated>created?'scheme_updated':'scheme_match';
+  const updatedAt=new Date(updated).toISOString();
   return {
     user_id:profile.id,
     scheme_id:record.id,
-    title:'A government scheme may match your profile',
-    message:`${scheme.name}: ${match.reason}\n\nPlease review the scheme details and official source. This is not an official eligibility decision.`,
+    event_type:eventType,
+    event_key:`scheme:${record.id}:${updatedAt}`,
+    title:eventType==='scheme_updated'?'A verified scheme matching your profile was updated':'A verified government scheme may match your profile',
+    message:`${scheme.name}: ${match.reason}${eventType==='scheme_updated'?'\n\nRelevant scheme information was updated. Please review the latest details and official source.':''}\n\nThis is not an official eligibility decision.`,
+    is_read:false,
+  };
+}
+
+function profileSavedNotification(profile:NotificationProfile) {
+  const updated=Date.parse(profile.updated_at);
+  if(!Number.isFinite(updated))return null;
+  return {
+    user_id:profile.id,
+    scheme_id:null,
+    event_type:'profile_saved',
+    event_key:`profile:${profile.id}:${profile.updated_at}`,
+    title:'Farmer profile saved',
+    message:'Your farmer profile was saved successfully. Scheme recommendations use the profile details you provided.',
     is_read:false,
   };
 }
 
 function matchingNotifications(profiles:NotificationProfile[],records:VerifiedSchemeRecord[]) {
-  const notifications:NonNullable<ReturnType<typeof matchingNotification>>[]=[];
+  const notifications:(NonNullable<ReturnType<typeof matchingNotification>>|NonNullable<ReturnType<typeof profileSavedNotification>>)[]=[];
   for(const record of records)for(const profile of profiles){
     try {
       const notification=matchingNotification(profile,record);
@@ -200,9 +295,9 @@ function matchingNotifications(profiles:NotificationProfile[],records:VerifiedSc
   return notifications;
 }
 
-async function persistMatchingNotifications(admin:NotificationAdmin,notifications:NonNullable<ReturnType<typeof matchingNotification>>[],context:string):Promise<number> {
+async function persistMatchingNotifications(admin:NotificationAdmin,notifications:(NonNullable<ReturnType<typeof matchingNotification>>|NonNullable<ReturnType<typeof profileSavedNotification>>)[],context:string):Promise<number> {
   if(!notifications.length)return 0;
-  const {data,error}=await admin.from('notifications').upsert(notifications,{onConflict:'user_id,scheme_id',ignoreDuplicates:true}).select('id');
+  const {data,error}=await admin.from('notifications').upsert(notifications,{onConflict:'user_id,event_key',ignoreDuplicates:true}).select('id');
   if(error){console.error(context+' could not save matching notifications.',{code:error.code||'unknown'});return 0;}
   return data?.length||0;
 }
@@ -214,13 +309,15 @@ async function reconcileProfileNotifications(userId:string): Promise<void> {
     return;
   }
   const [{data:profile,error:profileError},{data:records,error:schemeError}]=await Promise.all([
-    admin.from('profiles').select('id,state,district,crops,land_size,land_unit,landholding_status').eq('id',userId).maybeSingle(),
-    admin.from('scheme_catalog').select('id,data,verification_status').eq('verification_status','verified'),
+    admin.from('profiles').select('id,state,district,crops,land_size,land_unit,landholding_status,updated_at').eq('id',userId).maybeSingle(),
+    admin.from('scheme_catalog').select('id,data,verification_status,created_at,updated_at').eq('verification_status','verified'),
   ]);
   if(profileError){console.error('Profile notification reconciliation could not read the saved profile.',{code:profileError.code||'unknown'});return;}
   if(schemeError){console.error('Profile notification reconciliation could not read the verified catalogue.',{code:schemeError.code||'unknown'});return;}
-  if(!profile||!records?.length)return;
-  const notifications=matchingNotifications([profile as NotificationProfile],records as VerifiedSchemeRecord[]);
+  if(!profile)return;
+  const savedProfile=profile as NotificationProfile;
+  const profileNotification=profileSavedNotification(savedProfile);
+  const notifications=[...(profileNotification?[profileNotification]:[]),...matchingNotifications([savedProfile],(records||[]) as VerifiedSchemeRecord[])];
   await persistMatchingNotifications(admin,notifications,'Profile notification reconciliation');
 }
 
@@ -228,8 +325,8 @@ async function reconcileVerifiedSchemeNotifications(): Promise<void> {
   const admin=createAdminSupabaseClient();
   if(!admin)return;
   const [{data:records,error:schemeError},{data:profiles,error:profileError}]=await Promise.all([
-    admin.from('scheme_catalog').select('id,data,verification_status').eq('verification_status','verified'),
-    admin.from('profiles').select('id,state,district,crops,land_size,land_unit,landholding_status'),
+    admin.from('scheme_catalog').select('id,data,verification_status,created_at,updated_at').eq('verification_status','verified'),
+    admin.from('profiles').select('id,state,district,crops,land_size,land_unit,landholding_status,updated_at'),
   ]);
   if(schemeError){console.error('Automatic scheme notification scan could not read the catalogue.',{code:schemeError.code||'unknown'});return;}
   if(profileError){console.error('Automatic scheme notification scan could not read farmer profiles.',{code:profileError.code||'unknown'});return;}
@@ -261,18 +358,18 @@ function startSchemeNotificationScanner(): void {
   void scan();
 }
 app.get('/api/health', (_req, res) => res.json({ success: true, data: { status: 'ok', supabaseConfigured:isSupabaseConfigured() } }));
-app.get('/api/schemes', async (req, res) => {
+app.get('/api/schemes', asyncHandler(async (req, res) => {
   const query = typeof req.query.q === 'string' ? req.query.q.trim().toLocaleLowerCase() : '';
   const catalog = await loadSchemes();
   const data = catalog.filter(s => !query || [s.name,s.nameKn,s.shortDescription,s.shortDescriptionKn,s.description,s.descriptionKn,s.level,...s.targetBeneficiaries].some(value => value.toLocaleLowerCase().includes(query)));
   return res.json({ success: true, data });
-});
-app.get('/api/schemes/:id', async (req, res) => {
+}));
+app.get('/api/schemes/:id', asyncHandler(async (req, res) => {
   const scheme = (await loadSchemes()).find(s => s.id === req.params.id);
   return scheme ? res.json({ success: true, data: scheme }) : fail(res, 'Scheme not found.', 404);
-});
+}));
 
-app.post('/api/schemes/recommend', async (req, res) => {
+app.post('/api/schemes/recommend', asyncHandler(async (req, res) => {
   const p = req.body as Partial<FarmerProfile>;
   if (typeof p.state !== 'string' || !p.state.trim()) return fail(res, 'Choose a state.');
   if (typeof p.district !== 'string' || !p.district.trim()) return fail(res, 'Enter a district.');
@@ -326,52 +423,140 @@ app.post('/api/schemes/recommend', async (req, res) => {
     if (s.status==='needs_review') conditions.push({ id:'verification',label:'Current availability',profileValue:s.status,requirement:'Verified current availability',result:'unknown',explanation:'Current scheme availability needs official verification.',sourceUrl:s.sourceUrl });
     const assessment=evaluateEligibility({state:p.state!,district:p.district!,crops:p.crops!,landSize:p.landSize!,landUnit:p.landUnit==='acres'?'acre':'hectare',landholdingType:p.landholdingType}, {...s,verification_status:s.verification_status});
     const assessmentConditions=s.conditions||[];
-    const eligibilityConditions: {id:string;label:string;description:string;profileValue:string;requiredValue:unknown;status:'eligible'|'not_eligible'|'unknown';sourceUrl:string;lastVerifiedAt?:string;verificationStatus:string}[]=assessmentConditions.filter(c=>c.required).map(c=>{
-      const matched=assessment.matchedConditionIds.includes(c.id), unknown=assessment.unknownConditionIds.includes(c.id);
-      return {id:c.id,label:c.label||c.field,description:c.description,profileValue:String(({state:p.state,district:p.district,crop:p.crops,crops:p.crops,land_size:`${p.landSize} ${p.landUnit}`,landSize:`${p.landSize} ${p.landUnit}`,landholding_status:p.landholdingType,landholdingStatus:p.landholdingType} as Record<string,unknown>)[c.field]??'Unavailable'),requiredValue:c.expectedValue, status:unknown?'unknown':matched?'eligible':'not_eligible',sourceUrl:c.sourceUrl,lastVerifiedAt:c.lastVerifiedAt,verificationStatus:c.verificationStatus};
+    const eligibilityConditions: {id:string;label:string;description:string;explanation:string;profileValue:string;requiredValue:unknown;required:boolean;status:'eligible'|'not_eligible'|'unknown';sourceUrl?:string;lastVerifiedAt?:string;verificationStatus:string}[]=assessmentConditions.map(c=>{
+      const matched=assessment.matchedConditionIds.includes(c.id), mismatched=assessment.mismatchedConditionIds.includes(c.id), unknown=assessment.unknownConditionIds.includes(c.id);
+      const status=!c.required||unknown?'unknown':matched?'eligible':mismatched?'not_eligible':'unknown';
+      const explanation=!c.required
+        ? 'This additional catalogue condition is not used to determine the overall eligibility result.'
+        : status==='eligible'
+          ? 'The available profile information satisfies this verified condition.'
+          : status==='not_eligible'
+            ? 'The available profile information does not satisfy this verified condition.'
+            : 'More information or current verification is needed to assess this condition.';
+      return {id:c.id,label:c.label||c.field,description:c.description,explanation,profileValue:String(({state:p.state,district:p.district,crop:p.crops,crops:p.crops,land_size:`${p.landSize} ${p.landUnit}`,landSize:`${p.landSize} ${p.landUnit}`,landholding_status:p.landholdingType,landholdingStatus:p.landholdingType} as Record<string,unknown>)[c.field]??'Not provided'),requiredValue:c.expectedValue,required:c.required,status,sourceUrl:c.sourceUrl,lastVerifiedAt:c.lastVerifiedAt,verificationStatus:c.verificationStatus||'needs_review'};
     });
-    if(!eligibilityConditions.length) eligibilityConditions.push({id:'conditions-missing',label:'Structured eligibility conditions',description:'No required structured conditions are available in the catalogue.',profileValue:'Unavailable',requiredValue:'Verified official conditions required',status:'unknown',sourceUrl:s.sourceUrl,lastVerifiedAt:undefined,verificationStatus:'unverified'});
+    for (const requirement of s.additionalRequirements || []) {
+      if (!requirement.required) continue;
+      eligibilityConditions.push({
+        id:`additional-requirement:${requirement.id}`,
+        label:requirement.id,
+        description:'This additional requirement is listed in the scheme catalogue, but no farmer-profile assessment rule is available.',
+        explanation:'More information is needed to assess this additional requirement.',
+        profileValue:'Not provided',
+        requiredValue:'Not specified',
+        required:true,
+        status:'unknown',
+        sourceUrl:requirement.sourceUrl,
+        lastVerifiedAt:requirement.lastVerifiedAt,
+        verificationStatus:requirement.verificationStatus||'needs_review',
+      });
+    }
     return { schemeId:s.id,status,reasons,missingInformation,conditions,profileMatch:{status:mismatch?'not_matched':'potential_match',reasons},eligibilityAssessment:{status:assessment.status,reason:assessment.reason,conditions:eligibilityConditions} };
   }).sort((a,b)=>({potential_match:0,needs_verification:1,not_matched:2}[a.status as 'potential_match'|'needs_verification'|'not_matched']-({potential_match:0,needs_verification:1,not_matched:2}[b.status as 'potential_match'|'needs_verification'|'not_matched'])));
   res.json({ success:true,data });
-});
+}));
 
-app.get('/api/me/profile', async (req,res) => {
+async function getChecklistScheme(schemeId:string): Promise<StoredScheme | undefined> {
+  const scheme = (await loadSchemes()).find(item => item.id === schemeId) as StoredScheme | undefined;
+  return scheme?.verification_status === 'verified' && scheme.status === 'active' ? scheme : undefined;
+}
+
+app.get('/api/me/schemes/:id/checklist', asyncHandler(async (req,res) => {
+  if (!isSupabaseConfigured()) return fail(res,'Account services are not configured. Set the Supabase environment variables and run the database migration.',503);
+  const auth = await authenticate(req); if (!auth) return fail(res,'Sign in to view your document checklist.',401);
+  const schemeId = Array.isArray(req.params.id) ? req.params.id[0] || '' : req.params.id;
+  const scheme = await getChecklistScheme(schemeId);
+  if (!scheme) return fail(res,'Scheme not found in the verified, active catalogue.',404);
+  const allowedDocuments = new Set(getChecklistDocuments(scheme.documentChecklist).map(document => document.documentKey));
+  const {data,error} = await auth.client.from('scheme_document_checklist')
+    .select('document_key,completed')
+    .eq('user_id',auth.user.id)
+    .eq('scheme_id',scheme.id);
+  if (error) return fail(res,'Could not load your checklist. Confirm that the checklist migration has been applied.',503);
+  const checklist = (data || []).filter(row => allowedDocuments.has(row.document_key));
+  return res.json({success:true,data:checklist});
+}));
+
+app.patch('/api/me/schemes/:id/checklist', asyncHandler(async (req,res) => {
+  if (!isSupabaseConfigured()) return fail(res,'Account services are not configured. Set the Supabase environment variables and run the database migration.',503);
+  const auth = await authenticate(req); if (!auth) return fail(res,'Sign in to update your document checklist.',401);
+  const schemeId = Array.isArray(req.params.id) ? req.params.id[0] || '' : req.params.id;
+  const scheme = await getChecklistScheme(schemeId);
+  if (!scheme) return fail(res,'Scheme not found in the verified, active catalogue.',404);
+  const documentKey = typeof req.body?.documentKey === 'string' ? req.body.documentKey.trim() : '';
+  if (!documentKey || documentKey.length > 120 || typeof req.body?.completed !== 'boolean') {
+    return fail(res,'Provide a valid catalogue document and choose completed or pending.');
+  }
+  const allowedDocuments = new Set(getChecklistDocuments(scheme.documentChecklist).map(document => document.documentKey));
+  if (!allowedDocuments.has(documentKey)) return fail(res,'This document is not in the scheme catalogue.');
+  const {data,error} = await auth.client.from('scheme_document_checklist')
+    .upsert({user_id:auth.user.id,scheme_id:scheme.id,document_key:documentKey,completed:req.body.completed},{onConflict:'user_id,scheme_id,document_key'})
+    .select('document_key,completed')
+    .single();
+  if (error) return fail(res,'Could not save your checklist. Confirm that the checklist migration has been applied.',503);
+  return res.json({success:true,data});
+}));
+
+app.get('/api/me/profile', asyncHandler(async (req,res) => {
   if (!isSupabaseConfigured()) return fail(res,'Account services are not configured. Set the Supabase environment variables and run the database migration.',503);
   const auth = await authenticate(req); if (!auth) return fail(res,'Sign in to view your farmer profile.',401);
   const {data,error} = await auth.client.from('profiles').select('*').eq('id',auth.user.id).maybeSingle();
   if (error) return fail(res,'Could not load your profile. Confirm that the database migration has been applied.',503);
   return res.json({success:true,data});
-});
+}));
 
-app.put('/api/me/profile', async (req,res) => {
+app.put('/api/me/profile', asyncHandler(async (req,res) => {
   if (!isSupabaseConfigured()) return fail(res,'Account services are not configured. Set the Supabase environment variables and run the database migration.',503);
   const auth = await authenticate(req); if (!auth) return fail(res,'Sign in to save your farmer profile.',401);
   if(!req.body||typeof req.body!=='object'||Array.isArray(req.body)) return fail(res,'Enter a valid farmer profile.');
   const body = req.body as Record<string,unknown>;
   const validation = validateProfile(body); if (validation) return fail(res,validation);
-  const profile = { id:auth.user.id,full_name:(body.full_name as string).trim(),email:auth.user.email || '',mobile_number:((body.mobile_number as string)||'').trim()||null,state:(body.state as string).trim(),district:(body.district as string).trim(),village:((body.village as string)||'').trim()||null,crops:(body.crops as string[]).map(c=>c.trim()),land_size:body.land_size as number,land_unit:body.land_unit as string,landholding_status:body.landholding_status as string };
+  const normalizedIrrigationTypes = body.irrigation_types === undefined
+    ? undefined
+    : body.irrigation_types === null
+      ? null
+      : Array.from(new Set(body.irrigation_types as IrrigationType[]));
+  const resolvedIrrigationTypes = normalizedIrrigationTypes && normalizedIrrigationTypes.length > 0 ? normalizedIrrigationTypes : null;
+  const resolvedIrrigationOther = resolvedIrrigationTypes?.includes('other')
+    ? ((body.irrigation_other as string).trim() || null)
+    : null;
+  const profile = {
+    id: auth.user.id,
+    full_name: (body.full_name as string).trim(),
+    email: auth.user.email || '',
+    mobile_number: ((body.mobile_number as string) || '').trim() || null,
+    state: (body.state as string).trim(),
+    district: (body.district as string).trim(),
+    village: ((body.village as string) || '').trim() || null,
+    crops: (body.crops as string[]).map(c => c.trim()),
+    land_size: body.land_size as number,
+    land_unit: body.land_unit as string,
+    landholding_status: body.landholding_status as string,
+    ...(body.annual_family_income === undefined ? {} : { annual_family_income: body.annual_family_income }),
+    ...(body.social_category === undefined ? {} : { social_category: body.social_category as SocialCategory | null }),
+    ...(body.irrigation_types === undefined ? {} : { irrigation_types: resolvedIrrigationTypes, irrigation_other: resolvedIrrigationOther }),
+  };
   const {data,error} = await auth.client.from('profiles').upsert(profile,{onConflict:'id'}).select('*').single();
   if (error) return fail(res,'Could not save your profile. Confirm the database migration and profile fields.',400);
   try { await reconcileProfileNotifications(auth.user.id); }
   catch { console.error('Profile notification reconciliation failed unexpectedly after a successful profile save.'); }
   return res.json({success:true,data});
-});
+}));
 
-app.get('/api/me/notifications', async (req,res) => {
+app.get('/api/me/notifications', asyncHandler(async (req,res) => {
   if (!isSupabaseConfigured()) return fail(res,'Account services are not configured. Set the Supabase environment variables and run the database migration.',503);
   const auth = await authenticate(req); if (!auth) return fail(res,'Sign in to view notifications.',401);
   const status = typeof req.query.status==='string'?req.query.status:'all';
   if (!['all','unread','read'].includes(status)) return fail(res,'Choose all, unread or read notifications.');
-  let query = auth.client.from('notifications').select('id,user_id,scheme_id,title,message,is_read,created_at').eq('user_id',auth.user.id).order('created_at',{ascending:false});
+  let query = auth.client.from('notifications').select('id,user_id,scheme_id,event_type,title,message,is_read,created_at').eq('user_id',auth.user.id).order('created_at',{ascending:false});
   if (status==='unread') query=query.eq('is_read',false);
   if (status==='read') query=query.eq('is_read',true);
   const {data,error} = await query;
   if (error) return fail(res,'Could not load notifications. Confirm that the database migration has been applied.',503);
   return res.json({success:true,data});
-});
+}));
 
-app.patch('/api/me/notifications/:id', async (req,res) => {
+app.patch('/api/me/notifications/:id', asyncHandler(async (req,res) => {
   if (!isSupabaseConfigured()) return fail(res,'Account services are not configured.',503);
   const auth = await authenticate(req); if (!auth) return fail(res,'Sign in to update notifications.',401);
   if (typeof req.body?.is_read!=='boolean') return fail(res,'Choose whether the notification is read.');
@@ -379,17 +564,17 @@ app.patch('/api/me/notifications/:id', async (req,res) => {
   if (error) return fail(res,'Could not update this notification.',400);
   if (!data) return fail(res,'Notification not found.',404);
   return res.json({success:true,data});
-});
+}));
 
-app.post('/api/me/notifications/read-all', async (req,res) => {
+app.post('/api/me/notifications/read-all', asyncHandler(async (req,res) => {
   if (!isSupabaseConfigured()) return fail(res,'Account services are not configured.',503);
   const auth = await authenticate(req); if (!auth) return fail(res,'Sign in to update notifications.',401);
   const {error} = await auth.client.from('notifications').update({is_read:true}).eq('user_id',auth.user.id).eq('is_read',false);
   if (error) return fail(res,'Could not mark notifications as read.',400);
   return res.json({success:true,data:{updated:true}});
-});
+}));
 
-app.post('/api/notify-new-schemes', async (req,res) => {
+app.post('/api/notify-new-schemes', asyncHandler(async (req,res) => {
   const expected = process.env.SCHEME_NOTIFICATION_JOB_TOKEN || '';
   const provided = req.header('x-notification-job-token') || '';
   if (!expected) return fail(res,'Scheme notification job is not configured.',503);
@@ -398,23 +583,20 @@ app.post('/api/notify-new-schemes', async (req,res) => {
   const admin=createAdminSupabaseClient(); if(!admin) return fail(res,'Notification generation requires the backend Supabase secret key.',503);
   const schemeId = typeof req.body?.schemeId==='string' ? req.body.schemeId.trim() : '';
   if(!schemeId || schemeId.length>100) return fail(res,'Provide a valid schemeId.');
-  const {data:record,error:schemeError}=await admin.from('scheme_catalog').select('id,data,verification_status').eq('id',schemeId).maybeSingle();
+  const {data:record,error:schemeError}=await admin.from('scheme_catalog').select('id,data,verification_status,created_at,updated_at').eq('id',schemeId).maybeSingle();
   if(schemeError||!record) return fail(res,'Scheme not found in the Supabase catalogue.',404);
   const scheme={...(record.data as StoredScheme),verification_status:record.verification_status};
   if(scheme.status!=='active'||scheme.verification_status!=='verified') return res.json({success:true,data:{created:0,reason:'Scheme is not verified and active.'}});
-  const {data:profiles,error:profileError}=await admin.from('profiles').select('id,state,district,crops,land_size,land_unit,landholding_status');
+  const {data:profiles,error:profileError}=await admin.from('profiles').select('id,state,district,crops,land_size,land_unit,landholding_status,updated_at');
   if(profileError) return fail(res,'Could not evaluate farmer profiles.',503);
-  const matches=(profiles||[]).flatMap(profile=>{
-    const outcome=evaluateNotificationMatch(profile as StoredProfile,scheme);
-    if(!outcome.matches) return [];
-    return [{user_id:profile.id,scheme_id:scheme.id,title:'A government scheme may match your profile / ಹೊಸ ಸರ್ಕಾರಿ ಯೋಜನೆ ನಿಮ್ಮ ಪ್ರೊಫೈಲ್‌ಗೆ ಹೊಂದಿರಬಹುದು',message:`${scheme.name}: ${outcome.reason}\n\nನಿಮ್ಮ ರೈತ ಪ್ರೊಫೈಲ್ ಯೋಜನೆಯ ದೃಢೀಕೃತ ಷರತ್ತುಗಳಿಗೆ ಹೊಂದಿರಬಹುದು. ಅಧಿಕೃತ ಮೂಲದಲ್ಲಿ ವಿವರ ಪರಿಶೀಲಿಸಿ. ಇದು ಅಧಿಕೃತ ಅರ್ಹತಾ ನಿರ್ಧಾರವಲ್ಲ.`,is_read:false}];
-  });
-  let created=0;
-  if(matches.length){const {data,error}=await admin.from('notifications').upsert(matches,{onConflict:'user_id,scheme_id',ignoreDuplicates:true}).select('id');if(error)return fail(res,'Could not save scheme notifications.',503);created=data?.length||0;}
+  const matches=matchingNotifications(profiles as NotificationProfile[],[record as VerifiedSchemeRecord]);
+  const {data,error}=matches.length?await admin.from('notifications').upsert(matches,{onConflict:'user_id,event_key',ignoreDuplicates:true}).select('id'):{data:[],error:null};
+  if(error)return fail(res,'Could not save scheme notifications.',503);
+  const created=data?.length||0;
   return res.json({success:true,data:{created}});
-});
+}));
 
-app.post('/api/ai/chat', limitGeminiRequests, async (req, res) => {
+app.post('/api/ai/chat', limitGeminiRequests, asyncHandler(async (req, res) => {
   const { message, language, schemeId } = req.body || {};
   if (typeof message !== 'string' || !message.trim() || message.length > 1500) return fail(res, 'Enter a question of up to 1,500 characters.');
   if (!['en', 'kn'].includes(language)) return fail(res, 'Choose English or Kannada.');
@@ -430,14 +612,21 @@ app.post('/api/ai/chat', limitGeminiRequests, async (req, res) => {
   let response: Response | null = null;
   let allAttemptsUnavailable = true;
   let exhaustedUnavailableRetries = false;
+  const geminiDeadline = Date.now() + geminiRequestBudgetMs;
   try {
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    for (let attempt = 0; attempt < geminiMaxAttempts; attempt += 1) {
+      const remainingBudget = geminiDeadline - Date.now();
+      if (remainingBudget <= 0) {
+        const timeoutError = new Error('Gemini request exceeded its time budget');
+        timeoutError.name = 'TimeoutError';
+        throw timeoutError;
+      }
       geminiHttpStatus = null;
       geminiResponseBody = '';
       response = null;
       try {
         response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(process.env.GEMINI_MODEL || 'gemini-2.5-flash')}:generateContent?key=${encodeURIComponent(apiKey)}`, {
-          method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({systemInstruction:{parts:[{text:system}]},contents:[{role:'user',parts:[{text:message.trim()}]}],generationConfig:{temperature:0.2,maxOutputTokens:2048}}), signal:AbortSignal.timeout(30000)
+          method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({systemInstruction:{parts:[{text:system}]},contents:[{role:'user',parts:[{text:message.trim()}]}],generationConfig:{temperature:0.2,maxOutputTokens:2048}}), signal:AbortSignal.timeout(Math.min(geminiAttemptTimeoutMs,remainingBudget))
         });
         geminiHttpStatus = response.status;
         geminiResponseBody = await response.text();
@@ -458,14 +647,14 @@ app.post('/api/ai/chat', limitGeminiRequests, async (req, res) => {
           upstreamStatus = errorPayload.error?.status;
         } catch { /* Not a structured Gemini error response. */ }
         const isUnavailable = geminiHttpStatus === 503 || upstreamStatus === 'UNAVAILABLE' || (error instanceof Error && /\bUNAVAILABLE\b/i.test(error.message));
-        const isRateLimited = geminiHttpStatus === 429;
-        const shouldRetry = isTimeout || isUnavailable || isRateLimited;
+        const shouldRetry = isTimeout || isUnavailable;
         if (!isUnavailable) allAttemptsUnavailable = false;
-        if (shouldRetry && attempt < 2) {
-          await new Promise(resolve => setTimeout(resolve, attempt === 0 ? 2000 : 4000));
-          continue;
+        const retryBudget = geminiDeadline - Date.now();
+        if (shouldRetry && attempt < geminiMaxAttempts - 1 && retryBudget > 0) {
+          await new Promise(resolve => setTimeout(resolve, Math.min(geminiRetryDelayMs, retryBudget)));
+          if (Date.now() < geminiDeadline) continue;
         }
-        exhaustedUnavailableRetries = allAttemptsUnavailable && isUnavailable && attempt === 2;
+        exhaustedUnavailableRetries = allAttemptsUnavailable && isUnavailable;
         throw error;
       }
     }
@@ -503,9 +692,20 @@ app.post('/api/ai/chat', limitGeminiRequests, async (req, res) => {
             : (language === 'kn' ? 'AI ಸೇವೆ ಈಗ ಲಭ್ಯವಿಲ್ಲ. ಯೋಜನೆಯ ಅಧಿಕೃತ ಮೂಲವನ್ನು ಪರಿಶೀಲಿಸಿ.' : 'The AI service is unavailable right now. Please check the official scheme source.') + busyMessage;
     res.status(503).json({ success:false,error:publicError });
   }
-});
+}));
 
 app.use((_req, res) => fail(res, 'Endpoint not found.', 404));
+app.use((error: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (res.headersSent) return next(error);
+  const errorRecord = typeof error === 'object' && error !== null ? error as { status?: unknown; statusCode?: unknown; name?: unknown } : {};
+  const candidateStatus = [errorRecord.status, errorRecord.statusCode].find(
+    (status): status is number => typeof status === 'number' && Number.isInteger(status) && status >= 400 && status <= 599,
+  );
+  const status = candidateStatus ?? 500;
+  const errorName = typeof errorRecord.name === 'string' ? errorRecord.name : 'UnknownError';
+  console.error('Unhandled API request error.', { name: errorName, status });
+  return fail(res, status >= 500 ? 'An unexpected server error occurred.' : 'Invalid request.', status);
+});
 export { app };
 export default app;
 

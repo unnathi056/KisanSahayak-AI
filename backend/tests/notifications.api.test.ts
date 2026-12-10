@@ -11,6 +11,7 @@ const otherNotice={id:'notice-b',user_id:'user-b',scheme_id:'scheme-b',title:'Ot
 let supabaseServer:Server;
 let apiServer:Server;
 let endpoint='';
+let savedProfile:Record<string,unknown>|null=null;
 
 before(async()=>{
   process.env.NODE_ENV='test';
@@ -23,7 +24,7 @@ before(async()=>{
     }
     if(url.pathname==='/rest/v1/profiles'&&req.method==='GET'){
       res.writeHead(200,{'Content-Type':'application/json'});
-      res.end('[]');
+      res.end(JSON.stringify(savedProfile?[savedProfile]:[]));
       return;
     }
     if(url.pathname==='/rest/v1/scheme_catalog'&&req.method==='GET'){
@@ -37,6 +38,7 @@ before(async()=>{
       req.on('end',()=>{
         const body=JSON.parse(rawBody) as Record<string,unknown>;
         profileRequests.push({method:req.method||'',url:url.toString(),body});
+        savedProfile=body;
         res.writeHead(201,{'Content-Type':'application/json','Content-Range':'0-0/*'});
         res.end(JSON.stringify(body));
       });
@@ -150,11 +152,100 @@ test('existing owner profiles with positive land remain saveable',async()=>{
     land_size:2,
     land_unit:'acre',
     landholding_status:'owner',
+    annual_family_income:450000,
   });
   assert.equal(response.status,200);
   const payload=await response.json() as {data:{land_size:number;landholding_status:string}};
   assert.equal(payload.data.land_size,2);
   assert.equal(payload.data.landholding_status,'owner');
+  assert.equal(lastProfileRequest().body?.annual_family_income,450000);
+});
+
+test('annual family income is optional but rejects invalid values',async()=>{
+  const base={full_name:'Farmer',state:'Karnataka',district:'Mysuru',crops:['ragi'],land_size:2,land_unit:'acre',landholding_status:'owner'};
+  const omitted=await callApi('/api/me/profile','PUT',base);
+  assert.equal(omitted.status,200);
+  const saved=await callApi('/api/me/profile','PUT',{...base,annual_family_income:450000.25});
+  assert.equal(saved.status,200);
+  assert.equal(lastProfileRequest().body?.annual_family_income,450000.25);
+  const loaded=await callApi('/api/me/profile');
+  assert.equal(loaded.status,200);
+  assert.equal((await loaded.json() as {data:{annual_family_income:number}}).data.annual_family_income,450000.25);
+  const cleared=await callApi('/api/me/profile','PUT',{...base,annual_family_income:null});
+  assert.equal(cleared.status,200);
+  assert.equal(lastProfileRequest().body?.annual_family_income,null);
+  const invalid=await callApi('/api/me/profile','PUT',{...base,annual_family_income:-1});
+  assert.equal(invalid.status,400);
+  assert.equal((await invalid.json() as {error:string}).error,'Enter a valid annual family income or leave it blank.');
+});
+
+test('social category accepts every supported optional value and rejects invalid values',async()=>{
+  const base={full_name:'Farmer',state:'Karnataka',district:'Mysuru',crops:['ragi'],land_size:2,land_unit:'acre',landholding_status:'owner'};
+  const omitted=await callApi('/api/me/profile','PUT',base);
+  assert.equal(omitted.status,200);
+  assert.equal('social_category' in (lastProfileRequest().body||{}),false);
+  for (const social_category of ['general','obc','sc','st','prefer_not_to_say'] as const) {
+    const response=await callApi('/api/me/profile','PUT',{...base,social_category});
+    assert.equal(response.status,200);
+    assert.equal(lastProfileRequest().body?.social_category,social_category);
+    const loaded=await callApi('/api/me/profile');
+    assert.equal(loaded.status,200);
+    assert.equal((await loaded.json() as {data:{social_category:string}}).data.social_category,social_category);
+  }
+  const blank=await callApi('/api/me/profile','PUT',{...base,social_category:null});
+  assert.equal(blank.status,200);
+  assert.equal(lastProfileRequest().body?.social_category,null);
+  const invalid=await callApi('/api/me/profile','PUT',{...base,social_category:'other'});
+  assert.equal(invalid.status,400);
+  assert.equal((await invalid.json() as {error:string}).error,'Choose a valid social category or leave it blank.');
+  const invalidArray=await callApi('/api/me/profile','PUT',{...base,social_category:['general']});
+  assert.equal(invalidArray.status,400);
+  assert.equal((await invalidArray.json() as {error:string}).error,'Choose a valid social category or leave it blank.');
+});
+
+test('irrigation types support multi-select, custom Other input, retrieval, and validation',async()=>{
+  const base={full_name:'Farmer',state:'Karnataka',district:'Mysuru',crops:['ragi'],land_size:2,land_unit:'acre',landholding_status:'owner'};
+  const omitted=await callApi('/api/me/profile','PUT',base);
+  assert.equal(omitted.status,200);
+  assert.equal('irrigation_types' in (lastProfileRequest().body||{}),false);
+
+  const allOptions=['rainfed','borewell','open_well','canal','drip_irrigation','sprinkler_irrigation','other'] as const;
+  const multiResponse=await callApi('/api/me/profile','PUT',{...base,irrigation_types:[...allOptions,'borewell'],irrigation_other:'  Farm pond  '});
+  assert.equal(multiResponse.status,200);
+  assert.deepEqual(lastProfileRequest().body?.irrigation_types,[...allOptions]);
+  assert.equal(lastProfileRequest().body?.irrigation_other,'Farm pond');
+
+  const loaded=await callApi('/api/me/profile');
+  assert.equal(loaded.status,200);
+  const loadedBody=await loaded.json() as {data:{irrigation_types:string[];irrigation_other:string|null}};
+  assert.deepEqual(loadedBody.data.irrigation_types,[...allOptions]);
+  assert.equal(loadedBody.data.irrigation_other,'Farm pond');
+
+  const withoutOther=await callApi('/api/me/profile','PUT',{...base,irrigation_types:['rainfed','canal'],irrigation_other:'Farm pond'});
+  assert.equal(withoutOther.status,200);
+  assert.deepEqual(lastProfileRequest().body?.irrigation_types,['rainfed','canal']);
+  assert.equal(lastProfileRequest().body?.irrigation_other,null);
+
+  const cleared=await callApi('/api/me/profile','PUT',{...base,irrigation_types:[],irrigation_other:null});
+  assert.equal(cleared.status,200);
+  assert.equal(lastProfileRequest().body?.irrigation_types,null);
+  assert.equal(lastProfileRequest().body?.irrigation_other,null);
+
+  const invalidOption=await callApi('/api/me/profile','PUT',{...base,irrigation_types:['flood']});
+  assert.equal(invalidOption.status,400);
+  assert.equal((await invalidOption.json() as {error:string}).error,'Choose valid irrigation types or leave them blank.');
+
+  const invalidType=await callApi('/api/me/profile','PUT',{...base,irrigation_types:'rainfed'});
+  assert.equal(invalidType.status,400);
+  assert.equal((await invalidType.json() as {error:string}).error,'Choose valid irrigation types or leave them blank.');
+
+  const missingOther=await callApi('/api/me/profile','PUT',{...base,irrigation_types:['other'],irrigation_other:'   '});
+  assert.equal(missingOther.status,400);
+  assert.equal((await missingOther.json() as {error:string}).error,'Specify the other irrigation type.');
+
+  const tooLongOther=await callApi('/api/me/profile','PUT',{...base,irrigation_types:['other'],irrigation_other:'x'.repeat(121)});
+  assert.equal(tooLongOther.status,400);
+  assert.equal((await tooLongOther.json() as {error:string}).error,'Other irrigation type must be 120 characters or fewer.');
 });
 
 test('notification list is explicitly scoped to the authenticated user',async()=>{

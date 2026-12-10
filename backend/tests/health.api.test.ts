@@ -4,7 +4,7 @@ import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
 process.env.NODE_ENV = 'test';
-const { app } = await import('../src/server.js');
+const { app, setRecommendationCatalogForTests } = await import('../src/server.js');
 const server: Server = app.listen(0, '127.0.0.1');
 await new Promise<void>(resolve => server.once('listening', resolve));
 const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -54,4 +54,24 @@ test('preflight requests from deployed Vercel origin are allowed', async () => {
   });
   assert.equal(response.status, 204);
   assert.equal(response.headers.get('access-control-allow-origin'), 'https://kisan-sahayak-ai-two.vercel.app');
+});
+
+test('unexpected async route errors return a JSON 500 response', async () => {
+  const brokenScheme = new Proxy({} as import('../src/types.js').Scheme, {
+    get() {
+      throw new Error('test route failure');
+    },
+  });
+  setRecommendationCatalogForTests([brokenScheme]);
+  try {
+    const response = await fetch(`${endpoint}/api/schemes`);
+    assert.equal(response.status, 500);
+    assert.match(response.headers.get('content-type') || '', /application\/json/);
+    assert.deepEqual(await response.json(), {
+      success: false,
+      error: 'An unexpected server error occurred.',
+    });
+  } finally {
+    setRecommendationCatalogForTests(null);
+  }
 });

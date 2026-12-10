@@ -17,12 +17,35 @@ const load=(fetcher:typeof fetch)=>requestRecommendations(fetcher,'test-token',p
 
 test('recommendation request returns successful results',async()=>{
   const fetcher:typeof fetch=async(input,init)=>{
-    assert.equal(input,'https://kisan-sahayak-ai-pi.vercel.app/api/schemes/recommend');
+    assert.equal(input,'https://kisansahayak-ai-3.onrender.com/api/schemes/recommend');
     assert.equal(init?.method,'POST');
     assert.equal(new Headers(init?.headers).get('Authorization'),'Bearer test-token');
     return response({success:true,data:[recommendation]});
   };
   assert.deepEqual(await load(fetcher),[recommendation]);
+});
+
+test('recommendation mapping preserves assessment statuses and backend explanations',async()=>{
+  const assessments=['eligible','not_eligible','unknown'] as const;
+  for(const status of assessments){
+    const assessment={
+      status,
+      reason:`Backend assessment: ${status}`,
+      conditions:[{
+        id:'state-check',
+        label:'State',
+        description:'Scheme availability',
+        explanation:`Backend condition explanation: ${status}`,
+        profileValue:'Karnataka',
+        requiredValue:'Karnataka',
+        required:true,
+        status,
+        verificationStatus:'verified',
+      }],
+    };
+    const rows=await load(async()=>response({success:true,data:[{...recommendation,eligibilityAssessment:assessment}]}));
+    assert.deepEqual(rows[0].eligibilityAssessment,assessment);
+  }
 });
 
 test('successful empty recommendation response remains an empty result',async()=>{

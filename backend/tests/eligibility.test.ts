@@ -129,6 +129,11 @@ test('land size requires an explicit matching unit',()=>{
 });
 
 test('a required additional requirement that is not verified remains unknown',()=>assert.equal(evaluate({conditions:[condition],additionalRequirements:[{id:'documents',required:true,verificationStatus:'unverified'}]}).status,'unknown'));
+test('a verified additional requirement without a farmer-profile rule remains unknown',()=>{
+  const result=evaluate({conditions:[condition],additionalRequirements:[{id:'household-check',required:true,verificationStatus:'verified',sourceUrl:'https://example.gov/rules',lastVerifiedAt:'2026-01-31'}]});
+  assert.equal(result.status,'unknown');
+  assert.deepEqual(result.unknownConditionIds,['additional-requirement:household-check']);
+});
 
 test('current schemes with no structured conditions preserve their Unknown result',()=>{
   assert.equal(evaluate({conditions:undefined}).status,'unknown');

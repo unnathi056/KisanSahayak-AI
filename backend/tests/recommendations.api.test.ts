@@ -22,6 +22,12 @@ test('actual route /api/schemes/recommend separates profile match from assessmen
  assert.equal(result.profileMatch.status,'potential_match'); assert.equal(result.eligibilityAssessment.status,'eligible');
  assert.notEqual(result.profileMatch.status,result.eligibilityAssessment.status);
 });
+test('checklist manifest metadata does not change recommendation results',async()=>{
+ const record=scheme([condition('Karnataka')]);
+ const baseline=await assess(record);
+ const withChecklist={...record,documentChecklist:{version:1 as const,status:'RESEARCH_IN_PROGRESS' as const,documents:[]}};
+ assert.deepEqual(await assess(withChecklist),baseline);
+});
 test('HTTP route returns not_eligible for a verified contrary condition',async()=>assert.equal((await assess(scheme([condition('Tamil Nadu')]))).eligibilityAssessment.status,'not_eligible'));
 test('missing and unverified conditions return unknown and never eligible',async()=>{
  for(const record of [scheme(),scheme([condition('Karnataka','unverified')])]){const outcome=(await assess(record)).eligibilityAssessment; assert.equal(outcome.status,'unknown'); assert.ok(outcome.conditions.every(c=>c.status==='unknown'));}

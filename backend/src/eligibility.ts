@@ -71,12 +71,12 @@ export function evaluateEligibility(
   options: { now?: Date; maxAgeDays?: number } & EligibilityEvaluationContext = {},
 ): EligibilityEvaluation {
   const now = options.now ?? new Date(); const maxAgeDays = options.maxAgeDays ?? 365;
-  const unknownConditionIds: string[] = []; const matchedConditionIds: string[] = [];
-  if (scheme.verification_status !== 'verified' || scheme.status !== 'active') return { status:'unknown', reason:'Scheme is not verified and active.', matchedConditionIds, unknownConditionIds:['scheme-status'] };
+  const unknownConditionIds: string[] = []; const matchedConditionIds: string[] = []; const mismatchedConditionIds: string[] = [];
+  if (scheme.verification_status !== 'verified' || scheme.status !== 'active') return { status:'unknown', reason:'Scheme is not verified and active.', matchedConditionIds, mismatchedConditionIds, unknownConditionIds:['scheme-status'] };
   const allConditions: unknown[] = Array.isArray(scheme.conditions) ? scheme.conditions : [];
   const required = allConditions.map((condition, index) => ({ condition, index }))
     .filter(({ condition }) => !isConditionRecord(condition) || condition.required !== false);
-  if (!required.length) return { status:'unknown', reason:'No required structured eligibility conditions are available.', matchedConditionIds, unknownConditionIds:['conditions-missing'] };
+  if (!required.length) return { status:'unknown', reason:'No required structured eligibility conditions are available.', matchedConditionIds, mismatchedConditionIds, unknownConditionIds:['conditions-missing'] };
 
   const validation = validateConditionMetadata(allConditions);
   const invalidIndexes = new Set(validation.issues.map(issue => issue.index));
@@ -108,7 +108,7 @@ export function evaluateEligibility(
         continue;
       }
       if (farmerEvidence.result === 'satisfied') matchedConditionIds.push(conditionId);
-      else mismatch = true;
+      else { mismatch = true; mismatchedConditionIds.push(conditionId); }
       continue;
     }
 
@@ -129,18 +129,18 @@ export function evaluateEligibility(
     else if (c.operator === 'eq') matches = typeof actual === 'number' && typeof c.expectedValue === 'number' ? actual === c.expectedValue : String(actual).toLocaleLowerCase() === String(c.expectedValue).toLocaleLowerCase();
     else if (typeof actual === 'number' && typeof c.expectedValue === 'number') matches = c.operator === 'gte' ? actual >= c.expectedValue : c.operator === 'lte' ? actual <= c.expectedValue : false;
     if (c.conditionType === 'exclusion') {
-      if (matches) mismatch = true;
+      if (matches) { mismatch = true; mismatchedConditionIds.push(conditionId); }
       else matchedConditionIds.push(conditionId);
     } else {
       if (matches) matchedConditionIds.push(conditionId);
-      else mismatch = true;
+      else { mismatch = true; mismatchedConditionIds.push(conditionId); }
     }
   }
   for (const r of scheme.additionalRequirements || []) {
-    const reqId = typeof r.id === 'string' && r.id.trim().length > 0 ? r.id.trim() : 'requirement';
-    if (r.required && (r.verificationStatus !== 'verified' || !r.sourceUrl || !r.lastVerifiedAt || !isHttpsUrl(r.sourceUrl) || !isFreshDate(r.lastVerifiedAt, now, maxAgeDays))) unknownConditionIds.push(reqId);
+    const reqId = `additional-requirement:${typeof r.id === 'string' && r.id.trim().length > 0 ? r.id.trim() : 'requirement'}`;
+    if (r.required) unknownConditionIds.push(reqId);
   }
-  if (mismatch) return { status:'not_eligible', reason:'A verified required condition is not satisfied.', matchedConditionIds, unknownConditionIds };
-  if (unknownConditionIds.length) return { status:'unknown', reason:'Required eligibility information is missing, unverified, out of scope, manually unverifiable, or stale.', matchedConditionIds, unknownConditionIds };
-  return { status:'eligible', reason:'All required verified conditions are satisfied; this is preliminary, not an official decision.', matchedConditionIds, unknownConditionIds };
+  if (mismatch) return { status:'not_eligible', reason:'A verified required condition is not satisfied.', matchedConditionIds, mismatchedConditionIds, unknownConditionIds };
+  if (unknownConditionIds.length) return { status:'unknown', reason:'Required eligibility information is missing, unverified, out of scope, manually unverifiable, or stale.', matchedConditionIds, mismatchedConditionIds, unknownConditionIds };
+  return { status:'eligible', reason:'All required verified conditions are satisfied; this is preliminary, not an official decision.', matchedConditionIds, mismatchedConditionIds, unknownConditionIds };
 }

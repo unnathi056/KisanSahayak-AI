@@ -1,4 +1,6 @@
-export const API_BASE = (import.meta.env?.VITE_API_URL || 'https://kisan-sahayak-ai-pi.vercel.app').trim();
+// Vercel must set VITE_API_URL at build time. This fallback keeps an omitted
+// setting pointed at the documented Render API rather than the retired Vercel API.
+export const API_BASE = (import.meta.env?.VITE_API_URL || 'https://kisansahayak-ai-3.onrender.com').trim();
 
 export function apiUrl(path: string, baseUrl: string | undefined = API_BASE): string {
   const rawBase = (baseUrl?.trim() ? baseUrl : API_BASE).trim();

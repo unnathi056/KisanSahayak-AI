@@ -1,6 +1,41 @@
 import { apiUrl } from './api';
 
-export type Recommendation = {schemeId:string;status:string;reasons:string[];missingInformation:string[]};
+export type RecommendationCondition = {
+  id:string;
+  label:string;
+  profileValue:string;
+  requirement:string;
+  result:'match'|'mismatch'|'unknown'|'not_applicable';
+  explanation:string;
+  sourceUrl:string;
+};
+export type RecommendationAssessmentCondition = {
+  id:string;
+  label:string;
+  description:string;
+  explanation:string;
+  profileValue:string;
+  requiredValue:unknown;
+  required:boolean;
+  status:'eligible'|'not_eligible'|'unknown';
+  sourceUrl?:string;
+  lastVerifiedAt?:string;
+  verificationStatus:string;
+};
+export type RecommendationAssessment = {
+  status:'eligible'|'not_eligible'|'unknown';
+  reason:string;
+  conditions?:RecommendationAssessmentCondition[];
+};
+export type Recommendation = {
+  schemeId:string;
+  status:string;
+  reasons:string[];
+  missingInformation:string[];
+  conditions?:RecommendationCondition[];
+  profileMatch?:{status:string;reasons:string[]};
+  eligibilityAssessment?:RecommendationAssessment;
+};
 export type RecommendationRequest = {
   state:string;
   district:string;

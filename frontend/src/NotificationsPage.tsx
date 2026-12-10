@@ -3,10 +3,10 @@ import type { Session } from '@supabase/supabase-js';
 import { apiUrl } from './api';
 
 type Lang = 'en' | 'kn';
-type Notice = { id:string; scheme_id:string; title:string; message:string; is_read:boolean; created_at:string };
+type Notice = { id:string; scheme_id:string|null; event_type:'profile_saved'|'scheme_match'|'scheme_updated'; title:string; message:string; is_read:boolean; created_at:string };
 type Scheme = { id:string; name:string; nameKn:string };
 
-export default function NotificationsPage({lang,session,schemes,onOpenScheme,onUnreadCountChange,onBackToHub}:{lang:Lang;session:Session;schemes:Scheme[];onOpenScheme:(id:string)=>void;onUnreadCountChange:(count:number)=>void;onBackToHub:()=>void}) {
+export default function NotificationsPage({lang,session,schemes,onOpenScheme,onOpenProfile,onUnreadCountChange,onBackToHub}:{lang:Lang;session:Session;schemes:Scheme[];onOpenScheme:(id:string)=>void;onOpenProfile:()=>void;onUnreadCountChange:(count:number)=>void;onBackToHub:()=>void}) {
   const [notices,setNotices]=useState<Notice[]>([]);
   const [filter,setFilter]=useState<'all'|'unread'|'read'>('all');
   const [loading,setLoading]=useState(true);
@@ -24,25 +24,27 @@ export default function NotificationsPage({lang,session,schemes,onOpenScheme,onU
   useEffect(()=>{
     let active=true;
     setLoading(true);setError('');
-    request<Notice[]>('/api/me/notifications').then(rows=>{if(active){setNotices(rows);onUnreadCountChange(rows.filter(n=>!n.is_read).length)}}).catch(e=>{if(active)setError(e instanceof Error?e.message:copy.error)}).finally(()=>{if(active)setLoading(false)});
+    request<Notice[]>('/api/me/notifications').then(rows=>{if(active)setNotices(rows)}).catch(e=>{if(active)setError(e instanceof Error?e.message:copy.error)}).finally(()=>{if(active)setLoading(false)});
     return()=>{active=false};
   },[session.access_token]);
 
+  useEffect(()=>{if(!loading&&!error)onUnreadCountChange(notices.filter(n=>!n.is_read).length)},[notices,loading,error,onUnreadCountChange]);
   const visible=useMemo(()=>notices.filter(n=>filter==='all'||(filter==='read'?n.is_read:!n.is_read)),[notices,filter]);
   const unreadCount=notices.filter(n=>!n.is_read).length;
-  async function markRead(notice:Notice){
-    if(notice.is_read)return;
+  async function markRead(notice:Notice):Promise<boolean>{
+    if(notice.is_read)return true;
     setError('');
-    try{await request(`/api/me/notifications/${notice.id}`,{method:'PATCH',body:JSON.stringify({is_read:true})});setNotices(old=>old.map(n=>n.id===notice.id?{...n,is_read:true}:n));onUnreadCountChange(Math.max(0,unreadCount-1))}
-    catch(e){setError(e instanceof Error?e.message:copy.error)}
+    try{await request(`/api/me/notifications/${notice.id}`,{method:'PATCH',body:JSON.stringify({is_read:true})});setNotices(old=>old.map(n=>n.id===notice.id?{...n,is_read:true}:n));return true}
+    catch(e){setError(e instanceof Error?e.message:copy.error);return false}
   }
   async function markAllRead(){
     if(!unreadCount)return;
     setError('');
-    try{await request('/api/me/notifications/read-all',{method:'POST',body:'{}'});setNotices(old=>old.map(n=>({...n,is_read:true})));onUnreadCountChange(0)}
+    try{await request('/api/me/notifications/read-all',{method:'POST',body:'{}'});setNotices(old=>old.map(n=>({...n,is_read:true})))}
     catch(e){setError(e instanceof Error?e.message:copy.error)}
   }
-  async function openNotice(notice:Notice){if(!notice.is_read)await markRead(notice);onOpenScheme(notice.scheme_id)}
+  async function openNotice(notice:Notice){if(!await markRead(notice))return;if(notice.scheme_id)onOpenScheme(notice.scheme_id);else onOpenProfile()}
+  function formatCreatedAt(value:string){return new Date(value).toLocaleString(en?'en-IN':'kn-IN',{dateStyle:'medium',timeStyle:'short'})}
 
   return <main className="flow account-flow notifications-page">
     <button className="back" onClick={onBackToHub}>← {en?'Back to Scheme Hub':'ಯೋಜನೆ ಕೇಂದ್ರಕ್ಕೆ ಹಿಂತಿರುಗಿ'}</button>
@@ -55,7 +57,7 @@ export default function NotificationsPage({lang,session,schemes,onOpenScheme,onU
         return <article className={'notification-row '+(!notice.is_read?'unread':'')} key={notice.id}>
           <button className="notification-content" onClick={()=>void openNotice(notice)} aria-label={`${notice.title}. ${en?'Open scheme':'ಯೋಜನೆ ತೆರೆಯಿರಿ'}`}>
             <span className="notification-title-row"><b>{notice.title}</b><span className={'notification-status '+(!notice.is_read?'is-unread':'')}>{notice.is_read?copy.statusRead:copy.statusUnread}</span></span>
-            <span className="notification-message">{notice.message}</span><small>{scheme?(lang==='kn'?scheme.nameKn:scheme.name):notice.scheme_id} · {new Date(notice.created_at).toLocaleDateString(en?'en-IN':'kn-IN')}</small>
+            <span className="notification-message">{notice.message}</span><small>{scheme?(lang==='kn'?scheme.nameKn:scheme.name):notice.event_type==='profile_saved'?(en?'Farmer Profile':'ರೈತ ಪ್ರೊಫೈಲ್'):notice.scheme_id} · {formatCreatedAt(notice.created_at)}</small>
           </button>
           <div className="notification-actions"><button className="text-link" onClick={()=>void openNotice(notice)}>{en?'View scheme':'ಯೋಜನೆ ನೋಡಿ'} ↗</button>{!notice.is_read&&<button className="secondary-button" onClick={()=>void markRead(notice)}>{copy.mark}</button>}</div>
         </article>;
